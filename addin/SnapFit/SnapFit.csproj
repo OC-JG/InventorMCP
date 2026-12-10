@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Inventor 2027 hosts .NET 10 (Bin\*.runtimeconfig.json). 2025/2026 host .NET 8: retarget to build for those. -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>x64</PlatformTarget>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <InventorDir Condition="'$(InventorDir)' == ''">C:\Program Files\Autodesk\Inventor 2027</InventorDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="check\**;live\**" />
+    <Reference Include="Autodesk.Inventor.Interop">
+      <HintPath>$(InventorDir)\Bin\Public Assemblies\Autodesk.Inventor.Interop.dll</HintPath>
+      <EmbedInteropTypes>false</EmbedInteropTypes>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
