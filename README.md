@@ -583,3 +583,17 @@ value is disputed the server now refuses rather than guessing, and
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
+
+## Snap Fit XL add-in
+
+[`addin/SnapFit/`](addin/SnapFit/) is a separate, native Inventor add-in (C#, no
+MCP involved): a ribbon button that adds a cantilever, U, L, loop, annular or
+torsion snap fit to the open part and shows the strain and forces while you
+size it, reading modulus and Poisson's ratio from the part's Inventor material.
+Each snap fit is driven by its own user parameters (`Snap1_Length`, ...) and
+hangs off the face and edge it was placed on, so it can be edited in fx and
+follows the part.
+It needs the .NET 10 SDK to build; `addin\SnapFit\install.ps1` builds it and
+registers it with Inventor 2027. `dotnet run --project addin/SnapFit/check`
+checks the maths with no Inventor, and `--project addin/SnapFit/live` builds
+every joint in a running one.
