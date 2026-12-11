@@ -60,17 +60,46 @@ static class Program
         Near("U with equal legs is half as stiff", u.Solve().DeflectionForce, 5.175 / 2);
         Near("U with equal legs, same strain as one leg at half the deflection", u.Solve().Strain, 0.01125 / 2);
 
-        // The guide's annular example: 200 mm lamp cover, 2.5 wall, 1 mm deflection each part,
-        // Es 2200, mu 0.6, 30 degrees -> strain 0.5 %, X = 1.7e-3, P = 748 N, W = 1346 N.
-        var ring = new SnapSpec { Type = SnapType.Annular, L1 = 200, T = 2.5, Hook = 1, E = 2200, Nu = 0.35, Mu = 0.6, LeadDeg = 30 };
+        // The guide's annular example: 200 mm lamp cover, 2.5 wall, a 1 mm bead ("y = 2 x 1 mm" on
+        // diameter), cover and housing about equally stiff so each gives half of it, Es 2200, mu 0.6,
+        // 30 degrees -> strain 0.5 %, X = 1.7e-3, P = 748 N, W = 1346 N.
+        var ring = new SnapSpec { Type = SnapType.Annular, L1 = 200, T = 2.5, Hook = 1, BothFlex = true, E = 2200, Nu = 0.35, Mu = 0.6, LeadDeg = 30 };
+        Near("guide annular undercut is on diameter", ring.Interference, 2);
         Near("guide annular strain", ring.Solve().Strain, 0.005);
         Near("guide annular transverse force", ring.Solve().DeflectionForce, 748, 0.015);
         Near("guide annular mating force", ring.Solve().MatingForce, 1346, 0.015);
 
-        // Machine Design's motor housing: plug 66, hub 71 outside, 1.5 ridge, Es 991, nu 0.45,
-        // mu 0.45, 35 degree lead -> 1384 N to assemble.
-        var motor = new SnapSpec { Type = SnapType.Annular, L1 = 66, T = 2.5, Hook = 1.5, E = 991, Nu = 0.45, Mu = 0.45, LeadDeg = 35 };
+        // Machine Design's motor housing: plug 66, hub 71 outside, 1.5 mm interference on diameter
+        // (66 stator in a 64.5 housing), Es 991, nu 0.45, mu 0.45, 35 degree lead -> 1384 N to assemble.
+        // The article works the force on the 66 mm plug diameter, so that is the joint diameter here,
+        // with the 1.5 mm as a 0.75 mm bead and no clearance.
+        var motor = new SnapSpec { Type = SnapType.Annular, L1 = 66, T = 2.5, Hook = 0.75, E = 991, Nu = 0.45, Mu = 0.45, LeadDeg = 35 };
         Near("motor housing assembly force", motor.Solve().MatingForce, 1384, 0.01);
+        // Its strain is (stator - housing) / housing = (66 - 64.5) / 64.5 = 2.3 %: a 63 mm shaft with a
+        // 1.5 mm bead (66 across the crest) in a 64.5 mm bore, so 1.5 mm of clearance before the bead.
+        var housing = new SnapSpec { Type = SnapType.Annular, L1 = 63, T = 2.5, Hook = 1.5, Clearance = 1.5 };
+        Near("motor housing strain is over the housing's own bore", housing.Solve().Strain, 1.5 / 64.5, 1e-9);
+
+        // A rigid 20 mm shaft with a 0.30 mm bead in a flexible 20 mm bore: the crest is 20.60 across, the
+        // bore has to open 0.60, and that is 3 % strain. Reading the bead's height as the undercut gave 1.5 %.
+        var bead = new SnapSpec { Type = SnapType.Annular, L1 = 20, T = 1.5, Hook = 0.30 };
+        Near("a 0.30 mm bead on a 20 mm shaft is 0.60 mm on diameter", bead.Solve().Interference, 0.60, 1e-12);
+        Near("and strains a 20 mm bore 3 %", bead.Solve().Strain, 0.03, 1e-12);
+        Near("the tallest bead 3 % allows there is 0.30 mm", new SnapSpec { Type = SnapType.Annular, L1 = 20, Hook = 0.30, StrainAllow = 0.03 }.Solve().MaxDeflection, 0.30, 1e-12);
+        // Clearance comes off the interference, and the strain is over whichever part gives.
+        var loose = new SnapSpec { Type = SnapType.Annular, L1 = 20, T = 1.5, Hook = 0.30, Clearance = 0.20 };
+        Near("0.20 mm of clearance leaves 0.40 mm, over the 20.20 mm bore", loose.Solve().Strain, 0.40 / 20.20, 1e-12);
+        loose.Inner = true;
+        Near("or over the 20 mm shaft when the shaft is the part that gives", loose.Solve().Strain, 0.40 / 20.00, 1e-12);
+        loose.BeadInBore = true;   // now 20 is the bore the bead stands in, and the shaft is 19.80
+        Near("or the 19.80 mm shaft when the bead is in a 20 mm bore", loose.Solve().Strain, 0.40 / 19.80, 1e-12);
+        loose.Inner = false;
+        Near("and the 20 mm bore itself when that gives", loose.Solve().Strain, 0.40 / 20.00, 1e-12);
+        bead.BothFlex = true;
+        Near("parts of equal stiffness each take half", bead.Solve().Strain, 0.015, 1e-12);
+        True("a bead no taller than the clearance is rejected", new SnapSpec { Type = SnapType.Annular, L1 = 20, Hook = 0.30, Clearance = 0.60 }.Validate() != null);
+        True("the bead's modelled height is still what was asked for",
+            Math.Abs(new SnapSpec { Type = SnapType.Annular, Hook = 0.30, Clearance = 0.20 }.Profile()[2][1] - 0.30) < 1e-12);
 
         // Torsion, by hand: bar r 1.5 x 15 long each side, 10 mm lever, 1 mm undercut, E 2300, nu 0.35.
         //   twist = asin(0.1) = 0.100167 rad; shear = twist * 1.5 / 15 = 0.0100167; strain = shear / 1.35
@@ -101,8 +130,10 @@ static class Program
         // parameters' own values and compare.
         foreach (SnapType type in Enum.GetValues(typeof(SnapType)))
             foreach (bool flip in new[] { false, true })
+            foreach (int variant in new[] { 0, 1, 2 })   // plain; with an extension; with the hook facing in as well
             {
-                var spec = new SnapSpec { Type = type, Flip = flip, Taper = true, FromEdge = 4, ReturnDeg = 50, Prefix = "Snap1_" };
+                var spec = new SnapSpec { Type = type, Flip = flip, Taper = true, FromEdge = 4, ReturnDeg = 50, Prefix = "Snap1_", Ext = variant > 0 ? 2 : 0, HookIn = variant == 2 };
+                if (spec.Validate() != null) { True(type + " variant " + variant + ": " + spec.Validate(), false); continue; }
                 var all = new List<Ex>();
                 foreach (Ex[] q in spec.Outline()) all.AddRange(q);
                 if (type != SnapType.Annular)
@@ -117,6 +148,21 @@ static class Program
                     if (Math.Abs(Evaluate(ex.S, spec) - ex.V) > 1e-9)
                     { True(type + ": " + ex.S + " should be " + ex.V + ", evaluates to " + Evaluate(ex.S, spec), false); break; }
             }
+        // An extension adds its own length of beam and nothing else; a hook turned in keeps its size and stays inside the U.
+        foreach (SnapType type in new[] { SnapType.Cantilever, SnapType.U, SnapType.L, SnapType.Torsion })
+        {
+            double thick = type == SnapType.Torsion ? new SnapSpec { Type = type }.Gap : new SnapSpec { Type = type }.T;
+            Near(type + " extension adds its length times the beam's thickness",
+                Area(new SnapSpec { Type = type, Ext = 2 }.Profile()) - Area(new SnapSpec { Type = type }.Profile()), 2 * thick);
+            True(type + " with an extension asks for a parameter to drive it", new SnapSpec { Type = type, Ext = 2 }.Parameters().Exists(p => p.Name == "Extension"));
+        }
+        var turnedIn = new SnapSpec { Type = SnapType.U, HookIn = true };
+        Near("a U hook turned in is the same size", Area(turnedIn.Profile()), Area(new SnapSpec { Type = SnapType.U }.Profile()));
+        double widest = 0;
+        foreach (double[] q in turnedIn.Profile()) widest = Math.Max(widest, q[0]);
+        Near("a U hook turned in stays within the legs", widest, 2 * turnedIn.T + turnedIn.Gap);
+        True("a U hook turned in needs a gap wider than the undercut", new SnapSpec { Type = SnapType.U, HookIn = true, Gap = 1 }.Validate() != null);
+
         True("a snap fit with a root radius asks for a parameter to drive it",
             new SnapSpec { Type = SnapType.Cantilever }.Parameters().Exists(p => p.Name == "RootRadius"));
         True("the U rounds its bend to a constant thickness",

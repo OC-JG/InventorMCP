@@ -201,8 +201,9 @@ class TestMirroringForInventorsXzPlane:
     def test_mirroring_twice_is_the_identity(self):
         there_and_back = self.plan().mirrored_u().mirrored_u()
         assert there_and_back.by_id("l1").end == pytest.approx((9.0, 0.0))
-        assert self.endpoints(there_and_back.by_id("a1")) == pytest.approx(
-            self.endpoints(self.plan().by_id("a1")))
+        # Point by point: pytest.approx no longer takes a tuple of tuples.
+        for back, first in zip(self.endpoints(there_and_back.by_id("a1")), self.endpoints(self.plan().by_id("a1"))):
+            assert back == pytest.approx(first)
 
     def test_only_inventors_xz_plane_needs_it(self):
         from inventor_mcp.backend.com import backend as com

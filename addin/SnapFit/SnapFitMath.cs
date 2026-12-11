@@ -100,6 +100,17 @@ namespace SnapFit
         public bool Remote;     // annular: bead further than 1.8.sqrt(d.t) from the end, forces x3
         public bool Inner;      // annular: the elastic part is the hollow shaft, not the hub round it
         public bool TwoBars = true;   // torsion: a bar each side of the lever
+        // Annular, for the figures only (the bead is modelled at the height asked for either way):
+        public double Clearance;   // how much bigger the bore is than the shaft, on diameter, before the bead
+        public bool BeadInBore;    // the bead stands in the hub's bore rather than on the shaft
+        public bool BothFlex;      // the mating part is about as flexible: each takes half the interference
+        public bool HookIn;     // U: the hook faces the main leg, into the gap, instead of away from it
+        public double Ext;      // how far the beam carries on past the hook (a tab to release it by); 0 for none
+
+        /// <summary>Where the last outline put the hook: the foot of its return ramp, its tip, the foot of its lead-in ramp.</summary>
+        public Ex[][] HookAt = new Ex[3][];
+        /// <summary>The two ends of the extension along the beam's surface in the last outline, or null when there is none.</summary>
+        public Ex[][] ExtAt;
 
         public string MaterialName;
         public double E = 2300, StrainAllow = 0.02, Mu = 0.5, Nu = 0.35;
@@ -107,6 +118,17 @@ namespace SnapFit
 
         /// <summary>Goes in front of every parameter name, "Snap3_" say, so two snap fits in one part do not collide.</summary>
         public string Prefix = "";
+
+        /// <summary>
+        /// Annular: what the guide calls the undercut y, which is on diameter (its example has a 1 mm bead as
+        /// "y = 2 x 1 mm"). A bead of radial height h makes the crest 2h across the diameter bigger (or the bore
+        /// smaller); whatever clearance the two parts start with comes off that.
+        /// </summary>
+        public double Interference { get { return 2 * Hook - Clearance; } }
+        double ShaftDiameter { get { return BeadInBore ? L1 - Clearance : L1; } }   // L1 is the surface the bead stands on
+        double BoreDiameter { get { return BeadInBore ? L1 : L1 + Clearance; } }
+        /// <summary>The diameter of the part that stretches or squeezes to let the bead by.</summary>
+        public double FlexDiameter { get { return Inner ? ShaftDiameter : BoreDiameter; } }
 
         public double Allowable { get { return StrainAllow * (Repeated ? 0.6 : 1); } }
         bool HasRoot { get { return Type == SnapType.Cantilever || Type == SnapType.U || Type == SnapType.L; } }
@@ -126,6 +148,8 @@ namespace SnapFit
         Ex eL2 { get { return Sym(Names[(int)Type][2], L2); } }
         Ex eGap { get { return Sym(Names[(int)Type][3], Gap); } }
         Ex eHook { get { return Sym("Undercut", Hook); } }
+        Ex eExt { get { return Sym("Extension", Ext); } }
+        bool HasExt { get { return Ext > 0 && (Type == SnapType.Cantilever || Type == SnapType.U || Type == SnapType.L || Type == SnapType.Torsion); } }
         Ex eWidth { get { return Sym("Width", Width); } }
         Ex eFrom { get { return Sym(Type == SnapType.Annular ? "FromEnd" : "FromEdge", FromEdge); } }
         Ex LeadRun { get { return eHook * new Ex(Cot(LeadDeg), "1 ul / tan(" + Prefix + "LeadAngle)"); } }
@@ -154,6 +178,7 @@ namespace SnapFit
             if (Type != SnapType.Annular) { p.Add(Length("Width", Width)); p.Add(Length("AlongEdge", AlongEdge)); }
             p.Add(Length(eFrom.S.Substring(Prefix.Length), FromEdge));
             if (HasRoot && Root > 0) p.Add(Length("RootRadius", Root));
+            if (HasExt) p.Add(Length("Extension", Ext));
             return p;
         }
 
@@ -173,6 +198,7 @@ namespace SnapFit
             if (ReturnDeg < 5 || ReturnDeg > 90) return "Return angle must be 5 to 90 degrees.";
             if (E <= 0 || StrainAllow <= 0 || Mu < 0 || Nu < 0 || Nu >= 0.5) return "Material values are out of range.";
             if (Root < 0) return "Root radius cannot be negative.";
+            if (Ext < 0) return "Extension cannot be negative.";
             switch (Type)
             {
                 case SnapType.U:
@@ -180,6 +206,8 @@ namespace SnapFit
                     if (Gap < Hook) return "Gap is smaller than the undercut: the leg cannot deflect far enough.";
                     if (L2 <= 0 || L2 >= L1) return "Return leg must be shorter than the outer height, or it hits the face.";
                     if (L1 - L2 + HookRun > L1 - T - Gap / 2) return "The hook does not fit on the return leg below the bend: lengthen it or steepen the angles.";
+                    if (L2 + Ext >= L1) return "The return leg and its extension reach the face: shorten one of them.";
+                    if (HookIn && Gap <= Hook) return "A hook facing into the gap needs a gap wider than the undercut.";
                     if (Root > Gap) return "Root radius is larger than the gap it sits in.";
                     break;
                 case SnapType.L:
@@ -189,7 +217,10 @@ namespace SnapFit
                     break;
                 case SnapType.Annular:
                     if (Gap < 0) return "Bead land cannot be negative.";
-                    if (Inner && L1 - 2 * T <= 0) return "Wall thickness leaves no bore in the shaft.";
+                    if (Clearance < 0) return "Clearance cannot be negative.";
+                    if (Interference <= 0) return "The clearance is as big as the bead across the diameter: nothing would catch.";
+                    if (ShaftDiameter <= 0) return "The clearance leaves no shaft.";
+                    if (Inner && ShaftDiameter - 2 * T <= 0) return "Wall thickness leaves no bore in the shaft.";
                     break;
                 case SnapType.Torsion:
                     if (L2 <= 0 || Gap <= 0) return "Sizes must be above zero.";
@@ -228,6 +259,10 @@ namespace SnapFit
             Ex O = Ex.Zero, t = eT, h = eHook, two = Ex.Num(2);
             var p = new List<Ex[]>();
             Ex foot = t;   // the footprint a flip mirrors within, so the root stays put
+            // ponytail: an extension is a corner more in the outline, so whether there is one is fixed when
+            // the snap fit is built. Its length can be changed in fx afterwards, but not to or from nothing.
+            Ex ext = HasExt ? eExt : O;
+            ExtAt = null;
             switch (Type)
             {
                 case SnapType.Cantilever:
@@ -235,28 +270,46 @@ namespace SnapFit
                     Ex l = eL1, heel = l + ReturnRun, top = heel + LeadRun;
                     p.Add(P(O, O)); p.Add(P(t, O)); p.Add(P(t, l));
                     p.Add(P(t + h, heel));
-                    p.Add(P(t, top)); p.Add(P(Taper ? t / two : O, top));
+                    p.Add(P(t, top));
+                    HookAt = new[] { P(t, l), P(t + h, heel), P(t, top) };
+                    if (HasExt) { p.Add(P(t, top + ext)); ExtAt = new[] { P(O, top), P(O, top + ext) }; }
+                    p.Add(P(Taper ? t / two : O, top + ext));
                     break;
                 }
                 case SnapType.U:
                 {
                     Ex height = eL1, under = height - t, inner = t + eGap, outer = two * t + eGap;
-                    Ex end = height - eL2, heel = end + ReturnRun;
+                    Ex foot_ = height - eL2, end = foot_ - ext, heel = foot_ + ReturnRun, top = heel + LeadRun;   // the extension hangs below the hook
                     foot = outer;
                     p.Add(P(O, O)); p.Add(P(t, O)); p.Add(P(t, under)); p.Add(P(inner, under));
-                    p.Add(P(inner, end)); p.Add(P(outer, end));
-                    p.Add(P(outer + h, heel));
-                    p.Add(P(outer, heel + LeadRun));
+                    if (HookIn)
+                    {
+                        // Down the inside of the return leg: lead-in, tip in the gap, return face, then any extension.
+                        p.Add(P(inner, top)); p.Add(P(inner - h, heel)); p.Add(P(inner, foot_));
+                        if (HasExt) p.Add(P(inner, end));
+                        p.Add(P(outer, end));
+                        HookAt = new[] { P(inner, foot_), P(inner - h, heel), P(inner, top) };
+                    }
+                    else
+                    {
+                        p.Add(P(inner, end)); p.Add(P(outer, end));
+                        if (HasExt) p.Add(P(outer, foot_));
+                        p.Add(P(outer + h, heel)); p.Add(P(outer, top));
+                        HookAt = new[] { P(outer, foot_), P(outer + h, heel), P(outer, top) };
+                    }
+                    if (HasExt) ExtAt = new[] { P(outer, end), P(outer, foot_) };
                     p.Add(P(outer, height)); p.Add(P(O, height));
                     break;
                 }
                 case SnapType.L:
                 {
                     Ex under = eL1, top = under + t, tip = eL2, crest = tip - LeadRun;
-                    p.Add(P(O, O)); p.Add(P(t, O)); p.Add(P(t, under)); p.Add(P(tip, under)); p.Add(P(tip, top));
+                    p.Add(P(O, O)); p.Add(P(t, O)); p.Add(P(t, under)); p.Add(P(tip + ext, under)); p.Add(P(tip + ext, top));
+                    if (HasExt) { p.Add(P(tip, top)); ExtAt = new[] { P(tip, under), P(tip + ext, under) }; }
                     p.Add(P(crest, top + h));
                     p.Add(P(crest - ReturnRun, top));
                     p.Add(P(O, top));
+                    HookAt = new[] { P(crest - ReturnRun, top), P(crest, top + h), P(tip, top) };
                     break;
                 }
                 case SnapType.Loop:
@@ -275,14 +328,18 @@ namespace SnapFit
                     Ex half = eGap / two, top = BarHeightEx + half, bottom = BarHeightEx - half;
                     Ex centre = eFrom + PostAcross / two, arm = eL2, crest = arm - LeadRun, heel = crest - ReturnRun;
                     Func<Ex, Ex> x = v => Flip ? centre - v : centre + v;
-                    p.Add(P(Flip ? centre + arm : centre - arm, bottom)); p.Add(P(x(arm), bottom)); p.Add(P(x(arm), top));
+                    p.Add(P(Flip ? centre + arm : centre - arm, bottom)); p.Add(P(x(arm + ext), bottom)); p.Add(P(x(arm + ext), top));
+                    if (HasExt) { p.Add(P(x(arm), top)); ExtAt = new[] { P(x(arm), bottom), P(x(arm + ext), bottom) }; }
                     p.Add(P(x(crest), top + h));
                     p.Add(P(x(heel), top));
                     p.Add(P(Flip ? centre + arm : centre - arm, top));
+                    HookAt = new[] { P(x(heel), top), P(x(crest), top + h), P(x(arm), top) };
                     return p;
                 }
             }
             foreach (var q in p) q[0] = Across(q[0], foot);
+            foreach (var q in HookAt) q[0] = Across(q[0], foot);
+            if (ExtAt != null) foreach (var q in ExtAt) q[0] = Across(q[0], foot);
             return p;
         }
 
@@ -354,7 +411,9 @@ namespace SnapFit
         ///
         /// Annular: strain = y/d and P = y.d.E.X, X the guide's geometric factor for
         /// an elastic hub (XN) or an elastic hollow shaft (XW), three times that
-        /// when the bead is remote from the end.
+        /// when the bead is remote from the end. y is the interference on diameter
+        /// (twice the bead's height, less the clearance), halved when both parts give
+        /// about equally, and d is the diameter of the part that gives.
         ///
         /// Torsion: sin(twist) = y / lever arm, shear strain = twist.r / bar length,
         /// allowable shear strain = (1 + nu) x allowable strain, G = E / (2(1 + nu)),
@@ -385,11 +444,13 @@ namespace SnapFit
                     r.DeflectionForce = Width * T * T * E * r.Strain / (6 * L1);
                     return Ramps(r);
                 case SnapType.Annular:
-                    double q = Inner ? L1 / (L1 - 2 * T) : (L1 + 2 * T) / L1;
+                    double d = FlexDiameter, share = BothFlex ? 0.5 : 1, y = Interference * share;
+                    double q = Inner ? d / (d - 2 * T) : (d + 2 * T) / d;
                     double x = 0.62 * Math.Sqrt((q - 1) / (q + 1)) / ((q * q + 1) / (q * q - 1) + (Inner ? -Nu : Nu));
-                    r.Strain = Hook / L1;
-                    r.MaxDeflection = Allowable * L1;
-                    r.DeflectionForce = Hook * L1 * E * x * (Remote ? 3 : 1);
+                    r.Interference = Interference;
+                    r.Strain = y / d;
+                    r.MaxDeflection = (Allowable * d / share + Clearance) / 2;   // the tallest bead the allowable strain lets by
+                    r.DeflectionForce = y * d * E * x * (Remote ? 3 : 1);
                     return Ramps(r);
                 case SnapType.Torsion:
                     double twist = Math.Asin(Hook / L2);
@@ -436,6 +497,8 @@ namespace SnapFit
     public sealed class SnapResult
     {
         public double Strain, MaxDeflection, DeflectionForce, MatingForce, SeparationForce, TwistDeg;
+        /// <summary>Annular only: the interference on diameter the strain was worked from. For that type MaxDeflection is the tallest bead, radially.</summary>
+        public double Interference;
     }
 
     /// <summary>One line of the dialog's material list. E in MPa, strain in percent.</summary>

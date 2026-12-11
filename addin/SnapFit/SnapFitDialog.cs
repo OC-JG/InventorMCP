@@ -42,7 +42,10 @@ namespace SnapFit
         readonly Label status = new Txt { AutoSize = true, Margin = new Padding(3, 6, 3, 6) };
         readonly Button ok = new Button { Text = "OK" };
         readonly Timer later = new Timer { Interval = 350 };
-        readonly Label lWidth, lFromEdge, lAlongEdge, lRoot;
+        readonly Label lWidth, lFromEdge, lAlongEdge, lRoot, lClear, cHook;
+        readonly Field clearance;
+        readonly CheckBox beadInBore = Tick("Bead is in the bore, not on the shaft");
+        readonly CheckBox bothFlex = Tick("Mating part gives about as much (each takes half)");
         readonly Field t, l1, l2, gap, hook, width, lead, ret, fromEdge, alongEdge, root, modulus, strain, mu, nu;
         readonly List<Field> fields = new List<Field>();
         readonly Diagram beamPicture, hookPicture;
@@ -52,7 +55,12 @@ namespace SnapFit
         Label lastBand, hookBand;
         readonly Label typeName = new Txt { AutoSize = true, Margin = new Padding(0, 1, 0, 1) };
         char target = '-';
-        bool haveFace, haveEdge, shownCurrent, loading = true;
+        bool haveFace, haveEdge, havePoint, hadExt, shownCurrent, loading = true;
+        SnapSpec drawn;   // the snap fit as the diagrams last drew it: unflipped, at the edge
+        Button pointButton;
+        Field ext;
+        readonly Label pointLabel = Caption("Point (optional)");
+        readonly CheckBox hookIn = Tick("Hook faces in, towards the main leg");
         string buildError;
         bool arrange;   // a new joint type: put each value box on the side of the diagram its dimension is on
 
@@ -134,6 +142,9 @@ namespace SnapFit
             edgeButton = PickButton('e');
             table.Controls.Add(faceLabel); table.Controls.Add(faceButton);
             table.Controls.Add(edgeLabel); table.Controls.Add(edgeButton);
+            pointButton = PickButton('p');
+            table.Controls.Add(pointLabel); table.Controls.Add(pointButton);
+            tips.SetToolTip(pointButton, "A sketch point, work point or corner on the face to stand it on, instead of the middle of the edge. The edge then only says which way it is turned.");
             lFromEdge = Row("", fromEdge = Num(-500, 500, Spec.FromEdge));
             lAlongEdge = Row("Along the edge from its middle", alongEdge = Num(-500, 500, Spec.AlongEdge));
 
@@ -165,7 +176,8 @@ namespace SnapFit
             foreach (var box in new[] { flip, taper, remote, inner, twoBars }) ticks.Controls.Add(box);
             Wide(ticks);
             flip.Checked = Spec.Flip; taper.Checked = Spec.Taper; remote.Checked = Spec.Remote;
-            inner.Checked = Spec.Inner; twoBars.Checked = Spec.TwoBars;
+            inner.Checked = Spec.Inner; twoBars.Checked = Spec.TwoBars; hookIn.Checked = Spec.HookIn;
+            hookIn.CheckedChanged += (sender, e) => { arrange = true; Recalculate(false); };
 
             // Beam and Hook: the profile as it will be built, each value box led to what it sizes.
             Section("Beam", wide);
@@ -176,13 +188,16 @@ namespace SnapFit
             cGap = beamPicture.Slot(gap = Num(0, 100, Spec.Gap), 3);
             lWidth = Row("", width = Num(0.1, 500, Spec.Width));
             lRoot = Row("Root fillet radius (0 for none)", root = Num(0, 50, Spec.Root));
+            lClear = Row("Clearance, on diameter", clearance = Num(0, 50, Spec.Clearance));
+            tips.SetToolTip(clearance, "How much bigger the bore is than the shaft. It comes off the interference: a 0.3 mm bead is 0.6 mm on diameter, less this.");
 
             Section("Hook", wide);
             hookBand = lastBand;
             Wide(hookPicture = new Diagram(this, wide - Px(22), Px(160)));
-            hookPicture.Slot(hook = Num(0.05, 50, Spec.Hook), 0).Text = "Undercut";
+            cHook = hookPicture.Slot(hook = Num(0.05, 50, Spec.Hook), 0);
             hookPicture.Slot(lead = Num(5, 85, Spec.LeadDeg, "deg"), 1).Text = "Lead-in angle";
             hookPicture.Slot(ret = Num(5, 90, Spec.ReturnDeg, "deg"), 3).Text = "Return angle";
+            hookPicture.Slot(ext = Num(0, 200, Spec.Ext), 2).Text = "Extension";
 
             Section("Calculation", wide, false);
             material.Width = Px(150);
@@ -222,7 +237,8 @@ namespace SnapFit
             cancel.Click += (sender, e) => Close();
             later.Tick += (sender, e) => Redraw();
             preview.CheckedChanged += (sender, e) => { preview.Invalidate(); Stale(); };
-            foreach (var box in new[] { flip, taper, remote, inner, twoBars, repeated })
+            beadInBore.Checked = Spec.BeadInBore; bothFlex.Checked = Spec.BothFlex;
+            foreach (var box in new[] { flip, taper, remote, inner, twoBars, repeated, beadInBore, bothFlex })
                 box.CheckedChanged += (sender, e) => Recalculate(false);
             material.SelectedIndexChanged += (sender, e) => UseMaterial(!loading);
             Shown += (sender, e) => Aim('f');
@@ -253,11 +269,21 @@ namespace SnapFit
         }
 
         /// <summary>The add-in calls this when the user has clicked a face or an edge in the model.</summary>
-        public void Picked(bool face)
+        public void Picked(char what)
         {
-            if (face) { haveFace = true; haveEdge = false; Aim('e'); }
+            if (what == 'f') { haveFace = true; haveEdge = havePoint = false; Aim('e'); }
+            else if (what == 'p') { havePoint = true; haveEdge = true; Aim('-'); }   // the add-in chose the nearest edge if none was picked
             else { haveEdge = true; Aim('-'); }
+            Placing();
             Recalculate(false);
+        }
+
+        /// <summary>The two offsets are from the edge's middle, or from the point once one is picked.</summary>
+        void Placing()
+        {
+            lFromEdge.Text = Ring ? "Bead start, from the end" : havePoint ? "Across, from the point" : "In from the edge";
+            lAlongEdge.Text = havePoint ? "Along, from the point" : "Along the edge from its middle";
+            pointButton.Invalidate();
         }
 
         int Px(int at96) { return (int)Math.Round(at96 * s); }
@@ -318,8 +344,8 @@ namespace SnapFit
             button.FlatAppearance.MouseOverBackColor = button.FlatAppearance.MouseDownBackColor = Look.Input;
             button.Paint += (sender, e) =>
             {
-                bool have = what == 'f' ? haveFace : haveEdge;
-                string thing = (what == 'f' ? faceLabel : edgeLabel).Text;
+                bool have = what == 'f' ? haveFace : what == 'p' ? havePoint : haveEdge;
+                string thing = what == 'f' ? faceLabel.Text : what == 'p' ? "Point" : edgeLabel.Text;
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 float u = button.Height / 24f;
                 var arrow = new[] { P(8, 4, u), P(8, 18, u), P(11.5f, 15, u), P(14, 20, u), P(16, 19, u), P(13.5f, 14, u), P(18, 13.5f, u) };
@@ -332,8 +358,10 @@ namespace SnapFit
             };
             button.Click += (sender, e) =>
             {
-                if (what == 'f') haveFace = false;
-                haveEdge = false;
+                if (what == 'f') haveFace = haveEdge = havePoint = false;
+                else if (what == 'p') havePoint = false;   // the edge stays: it still says which way it is turned
+                else haveEdge = false;
+                Placing();
                 Aim(what);
                 Recalculate(false);
             };
@@ -347,7 +375,7 @@ namespace SnapFit
             target = what;
             shownCurrent = false;
             Want(what, Ring);
-            faceButton.Invalidate(); edgeButton.Invalidate();
+            faceButton.Invalidate(); edgeButton.Invalidate(); pointButton.Invalidate();
         }
 
         void Stale()
@@ -451,37 +479,53 @@ namespace SnapFit
         internal List<Dim> Dims(Diagram which, List<double[]> p)
         {
             var d = new List<Dim>();
+            SnapSpec z = drawn;
+            if (z == null) return d;
             Func<int, double> X = i => p[i][0], Y = i => p[i][1];
-            // side: -1 the leader leaves to the left, +1 to the right, 0 whichever the dimension is nearer.
+            // side: -1 the leader leaves to the left, +1 to the right, 0 whichever is clear.
             Action<Diagram, Field, double, double, double, double, int, int, int> length = (on, f, ax, ay, bx, by, ox, oy, side) =>
             { if (which == on) d.Add(new Dim { Box = f, Ax = ax, Ay = ay, Bx = bx, By = by, OffX = ox, OffY = oy, Side = side }); };
-            Action<Field, int, int, int> angle = (f, tip, to, other) =>
-            { if (which == hookPicture) d.Add(new Dim { Box = f, Angle = true, Ax = X(tip), Ay = Y(tip), Bx = X(to), By = Y(to), Cx = X(tip) + X(to) - X(other), Cy = Y(tip) + Y(to) - Y(other) }); };
+            Action<Field, double[], double[], double[]> angle = (f, tip, to, other) =>
+            { if (which == hookPicture) d.Add(new Dim { Box = f, Angle = true, Ax = tip[0], Ay = tip[1], Bx = to[0], By = to[1], Cx = tip[0] + to[0] - other[0], Cy = tip[1] + to[1] - other[1] }); };
             Diagram B = beamPicture, H = hookPicture;
             const int o = 16;
-            switch (Spec.Type)
+            // The hook, wherever this type and its options put it: foot of the return ramp, tip, foot of the lead-in.
+            double[] foot = null, tip = null, top = null, e0 = null, e1 = null;
+            if (z.Type != SnapType.Loop && z.Type != SnapType.Annular)
+            {
+                foot = new[] { z.HookAt[0][0].V, z.HookAt[0][1].V }; tip = new[] { z.HookAt[1][0].V, z.HookAt[1][1].V }; top = new[] { z.HookAt[2][0].V, z.HookAt[2][1].V };
+                if (z.ExtAt != null) { e0 = new[] { z.ExtAt[0][0].V, z.ExtAt[0][1].V }; e1 = new[] { z.ExtAt[1][0].V, z.ExtAt[1][1].V }; }
+                angle(lead, tip, top, foot); angle(ret, tip, foot, top);
+            }
+            switch (z.Type)
             {
                 case SnapType.Cantilever:
-                    length(B, t, X(0), Y(2) * 0.4, X(1), Y(2) * 0.4, 0, 0, -1);
-                    length(B, l1, X(3), 0, X(1), Y(2), o, 0, 0);
-                    length(H, hook, X(4), Y(4), X(3), Y(3), 0, -o, 1);
-                    angle(lead, 3, 4, 2); angle(ret, 3, 2, 4);
+                    length(B, t, 0, z.L1 * 0.4, z.T, z.L1 * 0.4, 0, 0, -1);
+                    length(B, l1, tip[0], 0, z.T, z.L1, o, 0, 0);
+                    length(H, hook, top[0], top[1], tip[0], tip[1], 0, -o, 1);
+                    if (e0 != null) length(H, ext, e0[0], e0[1], e1[0], e1[1], -o, 0, 0);
                     break;
                 case SnapType.U:
-                    length(B, t, X(9), Y(9), X(1), Y(9), 0, -o, -1);
-                    length(B, l1, X(0), 0, X(0), Y(9), -o, 0, 0);
-                    length(B, l2, X(6), Y(5), X(5), Y(8), o, 0, 0);
-                    length(B, gap, X(1), Y(4), X(4), Y(4), 0, o, 1);
-                    length(H, hook, X(7), Y(7), X(6), Y(6), 0, -o, 1);
-                    angle(lead, 6, 7, 5); angle(ret, 6, 5, 7);
+                {
+                    double inner = z.T + z.Gap, outer = 2 * z.T + z.Gap, end = z.L1 - z.L2 - (e0 != null ? z.Ext : 0);
+                    length(B, t, 0, z.L1, z.T, z.L1, 0, -o, -1);
+                    length(B, l1, 0, 0, 0, z.L1, -o, 0, 0);
+                    length(B, l2, Math.Max(outer, tip[0]), foot[1], outer, z.L1, o, 0, 0);
+                    length(B, gap, z.T, end, inner, end, 0, o, 1);
+                    length(H, hook, top[0], top[1], tip[0], tip[1], 0, -o, 0);
+                    if (e0 != null) length(H, ext, e0[0], e0[1], e1[0], e1[1], o, 0, 0);
                     break;
+                }
                 case SnapType.L:
-                    length(B, t, X(3), Y(3), X(4), Y(4), o, 0, 0);
-                    length(B, l1, X(3), 0, X(3), Y(2), o, 0, 0);
-                    length(B, l2, X(7), Y(7), X(4), Y(5), 0, -o, -1);
-                    length(H, hook, X(5), Y(5), X(4), Y(4), o, 0, 0);
-                    angle(lead, 5, 4, 6); angle(ret, 5, 6, 4);
+                {
+                    double reach = z.L2 + (e0 != null ? z.Ext : 0), under = z.L1, over = z.L1 + z.T;
+                    length(B, t, reach, under, reach, over, o, 0, 0);
+                    length(B, l1, reach, 0, reach, under, o, 0, 0);
+                    length(B, l2, 0, over, z.L2, tip[1], 0, -o, -1);
+                    length(H, hook, tip[0], tip[1], top[0], top[1], o, 0, 0);
+                    if (e0 != null) length(H, ext, e0[0], e0[1], e1[0], e1[1], 0, o, 1);
                     break;
+                }
                 case SnapType.Loop:
                 {
                     double x0 = double.MaxValue, x1 = double.MinValue, y1 = 0;
@@ -493,13 +537,13 @@ namespace SnapFit
                 case SnapType.Annular:
                     length(B, gap, X(3), Y(3), X(2), Y(2), 0, -o, 0);
                     length(H, hook, X(1), Y(1), X(2), Y(2), o, 0, 0);
-                    angle(lead, 3, 0, 1); angle(ret, 2, 1, 0);
+                    angle(lead, p[3], p[0], p[1]); angle(ret, p[2], p[1], p[0]);
                     break;
                 case SnapType.Torsion:
-                    length(B, l2, (X(0) + X(1)) / 2, Y(5), X(2), Y(3), 0, -o, 1);
-                    length(B, gap, X(0), Y(0), X(0), Y(5), -o, 0, 0);
-                    length(H, hook, X(3), Y(3), X(2), Y(2), o, 0, 0);
-                    angle(lead, 3, 2, 4); angle(ret, 3, 4, 2);
+                    length(B, l2, (X(0) + top[0]) / 2, top[1], top[0], tip[1], 0, -o, 1);
+                    length(B, gap, X(0), Y(0), X(0), top[1], -o, 0, 0);
+                    length(H, hook, tip[0], tip[1], top[0], top[1], o, 0, 0);
+                    if (e0 != null) length(H, ext, e0[0], e0[1], e1[0], e1[1], 0, o, 1);
                     break;
             }
             return d;
@@ -514,6 +558,7 @@ namespace SnapFit
             // The Hook view of a bead is about its height and two ramps: a long land between them only
             // squashes the picture flat, so there it is drawn no longer than the bead is high.
             if (which == hookPicture && shape.Type == SnapType.Annular) shape.Gap = Math.Min(shape.Gap, shape.Hook);
+            drawn = shape;
             return shape.Profile();
         }
 
@@ -542,7 +587,9 @@ namespace SnapFit
                 cL2.Text = new[] { "", "Return leg length", "Arm length", "", "", "Lever arm" }[k];
                 cGap.Text = new[] { "", "Gap between legs", "", "Post / bar size", "Land length", "Lever thickness" }[k];
                 lWidth.Text = loop ? "Window width" : rocker ? "Lever width" : "Width";
-                lFromEdge.Text = ring ? "Bead start, from the end" : "In from the edge";
+                pointLabel.Visible = pointButton.Visible = !ring;
+                if (ring) havePoint = false;
+                Placing();
                 typeName.Text = TypeNames[k];
                 faceLabel.Text = ring ? "Cylinder" : "Face";
                 faceButton.Invalidate(); edgeButton.Invalidate();
@@ -555,15 +602,20 @@ namespace SnapFit
                 hookBand.Visible = hookPicture.Parent.Visible = !loop;
                 foreach (Control c in hookPicture.Controls) c.Visible = !loop;
                 hook.Used = lead.Used = ret.Used = !loop;
+                ext.Used = !loop && !ring;
+                hookPicture.Show(ext, ext.Used);   // its caption with it
                 arrange = true;
                 Display(lWidth, width, !ring);
+                Display(lClear, clearance, ring);
+                cHook.Text = ring ? "Bead height (radial)" : "Undercut";
                 Display(lAlongEdge, alongEdge, !ring);
                 Display(lRoot, root, k <= (int)SnapType.L);
                 // Taken out rather than hidden: a hidden tick box still held its place in the panel.
                 ticks.Controls.Clear();
                 if (!loop && !ring) ticks.Controls.Add(flip);
+                if (kind == SnapType.U) ticks.Controls.Add(hookIn);
                 if (kind == SnapType.Cantilever) ticks.Controls.Add(taper);
-                if (ring) { ticks.Controls.Add(remote); ticks.Controls.Add(inner); }
+                if (ring) { ticks.Controls.Add(remote); ticks.Controls.Add(inner); ticks.Controls.Add(beadInBore); ticks.Controls.Add(bothFlex); }
                 if (rocker) ticks.Controls.Add(twoBars);
             }
 
@@ -573,15 +625,19 @@ namespace SnapFit
             Spec.LeadDeg = lead.Value; Spec.ReturnDeg = ret.Value;
             Spec.FromEdge = fromEdge.Value; Spec.AlongEdge = alongEdge.Value;
             Spec.Root = root.Value;
+            Spec.Ext = ext.Used ? ext.Value : 0;
+            Spec.HookIn = hookIn.Checked;
+            if (Spec.Ext > 0 != hadExt) { hadExt = Spec.Ext > 0; arrange = true; }   // its dimension has come or gone
             Spec.Flip = flip.Checked; Spec.Taper = taper.Checked; Spec.Repeated = repeated.Checked;
             Spec.Remote = remote.Checked; Spec.Inner = inner.Checked; Spec.TwoBars = twoBars.Checked;
+            Spec.Clearance = clearance.Used ? clearance.Value : 0; Spec.BeadInBore = beadInBore.Checked; Spec.BothFlex = bothFlex.Checked;
             Spec.E = modulus.Value; Spec.StrainAllow = strain.Value / 100;
             Spec.Mu = mu.Value; Spec.Nu = nu.Value;
             var chosen = material.SelectedItem as MaterialRow;
             Spec.MaterialName = chosen == null ? null : chosen.Name;
 
             // A flat face cannot carry a bead, nor a cylinder a hook: pick again.
-            if (Ring != wasRing && Visible) { haveFace = haveEdge = false; Aim('f'); }
+            if (Ring != wasRing && Visible) { haveFace = haveEdge = havePoint = false; Aim('f'); }
 
             buildError = null;
             if (arrange && Spec.Validate() == null) { arrange = false; beamPicture.Arrange(); hookPicture.Arrange(); }
@@ -607,10 +663,16 @@ namespace SnapFit
             else
             {
                 if (over) results.ForeColor = Look.Bad;
+                // A bead's height is radial but its strain comes from the interference on diameter, so say which is which.
+                string from = Ring
+                    ? "Interference on diameter: " + r.Interference.ToString("0.###") + " mm  (2 x " + Spec.Hook.ToString("0.###") + " bead - "
+                        + Spec.Clearance.ToString("0.###") + " clearance)\nStrain over the " + Spec.FlexDiameter.ToString("0.##") + " mm "
+                        + (Spec.Inner ? "shaft" : "bore") + (Spec.BothFlex ? ", taking half: " : ": ")
+                    : "Strain at " + Spec.Hook.ToString("0.##") + " mm deflection: ";
                 results.Text =
-                    "Strain at " + Spec.Hook.ToString("0.##") + " mm deflection: " + (r.Strain * 100).ToString("0.00") + " %  (allowable "
+                    from + (r.Strain * 100).ToString("0.00") + " %  (allowable "
                         + (Spec.Allowable * 100).ToString("0.0#") + " %" + (over ? " - OVER)" : ")") + "\n" +
-                    "Most it can deflect at allowable strain: " + r.MaxDeflection.ToString("0.00") + " mm\n" +
+                    (Ring ? "Tallest bead at allowable strain: " : "Most it can deflect at allowable strain: ") + r.MaxDeflection.ToString("0.00") + " mm\n" +
                     (Spec.Type == SnapType.Torsion ? "Twist of the bar: " + r.TwistDeg.ToString("0.0") + " deg\n" : "") +
                     "Deflection force: " + Newtons(r.DeflectionForce, "") + "\n" +
                     "Mating force: " + Newtons(r.MatingForce, "will not push on - lead-in too steep") + "\n" +
@@ -906,6 +968,7 @@ namespace SnapFit
                 PointF p = outline[i], q = outline[(i + 1) % outline.Length];
                 if ((p.Y - from.Y) * (q.Y - from.Y) >= 0) continue;
                 float x = p.X + (from.Y - p.Y) / (q.Y - p.Y) * (q.X - p.X);
+                if (x < Area.Left - 8 * s || x > Area.Right + 8 * s) continue;   // off the picture (the Hook view shows only part): not in the way
                 if ((x - from.X) * side > 1.5f) return false;
             }
             return true;
@@ -925,6 +988,9 @@ namespace SnapFit
             Place(box, slot % 2, (int)((slot / 2 == 0 ? 26 : Height / s - 34) * s));
             return caption;
         }
+
+        /// <summary>Shows or hides a box together with its caption.</summary>
+        public void Show(Field box, bool visible) { box.Visible = captions[box].Visible = visible; }
 
         void Place(Field box, int side, int y)
         {
@@ -1012,6 +1078,10 @@ namespace SnapFit
                         float top = Math.Min(o.P.Y, o.Q.Y) - 5 * s, bottom = Math.Max(o.P.Y, o.Q.Y) + 5 * s;
                         if ((o.P.X - from.X) * (o.P.X - turn) < 0 && from.Y > top && from.Y < bottom) y = Math.Min(y, top - 4 * s);
                     }
+                    // Hemmed in on both sides (a hook inside the U): straight down until the way out is clear, then across.
+                    if (y == from.Y && !Clear(from, left ? -1 : 1))
+                        for (float drop = 6 * s; from.Y + drop < Area.Bottom + 20 * s; drop += 6 * s)
+                            if (Clear(new PointF(from.X, from.Y + drop), left ? -1 : 1)) { y = from.Y + drop; break; }
                     var path = new List<PointF> { from };
                     if (y != from.Y) path.Add(new PointF(from.X, y));
                     path.Add(new PointF(turn, y)); path.Add(new PointF(turn, boxY)); path.Add(new PointF(boxX, boxY));
