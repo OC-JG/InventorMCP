@@ -93,6 +93,7 @@ namespace SnapFit
 
                 Face face = null;
                 Edge edge = null;
+                object standOn = null;   // a sketch point, work point or corner to stand it on, instead of the edge's middle
                 Transaction shown = null;   // the preview: the real features, in a transaction not yet ended
                 InteractionEvents interaction = app.CommandManager.CreateInteractionEvents();
                 SelectEvents select = interaction.SelectEvents;
@@ -118,9 +119,17 @@ namespace SnapFit
                         select.ClearSelectionFilter();
                         if (what == 'f') select.AddSelectionFilter(ring ? SelectionFilterEnum.kPartFaceCylindricalFilter : SelectionFilterEnum.kPartFacePlanarFilter);
                         if (what == 'e') select.AddSelectionFilter(ring ? SelectionFilterEnum.kPartEdgeCircularFilter : SelectionFilterEnum.kPartEdgeLinearFilter);
+                        if (what == 'p')
+                        {
+                            standOn = null;
+                            select.AddSelectionFilter(SelectionFilterEnum.kSketchPointFilter);
+                            select.AddSelectionFilter(SelectionFilterEnum.kWorkPointFilter);
+                            select.AddSelectionFilter(SelectionFilterEnum.kPartVertexFilter);
+                        }
                         interaction.StatusBarText =
                             what == 'f' ? (ring ? "Pick the cylindrical face the bead goes round" : "Pick the flat face the snap fit stands on")
                           : what == 'e' ? (ring ? "Pick the circular edge at the end the bead is measured from" : "Pick a straight edge of that face")
+                          : what == 'p' ? "Pick a sketch point, work point or corner on that face to stand it on"
                           : "Snap Fit XL";
                     };
                     select.OnSelect += (picked, device, point, viewPoint, view) =>
@@ -128,7 +137,35 @@ namespace SnapFit
                         // Only note the pick here. Changing the selection filter from inside Inventor's own
                         // selection callback brought Inventor down, so the dialog reacts once this has returned.
                         object one = picked[1];
-                        if (one is Face) { face = (Face)one; edge = null; dialog.BeginInvoke((Action)(() => dialog.Picked(true))); }
+                        if (one is Face) { face = (Face)one; edge = null; standOn = null; dialog.BeginInvoke((Action)(() => dialog.Picked('f'))); }
+                        else if (one is SketchPoint || one is WorkPoint || one is Vertex)
+                        {
+                            if (face == null) return;
+                            // It has to be on the face, and with no edge chosen yet the nearest straight one turns it.
+                            Point at = (Point)(one is SketchPoint ? (object)((SketchPoint)one).Geometry3d : one is WorkPoint ? (object)((WorkPoint)one).Point : ((Vertex)one).Point);
+                            double[] spot = Xyz(at), normal = new double[3];
+                            face.Evaluator.GetNormalAtPoint(ref spot, ref normal);
+                            Edge nearest = edge;
+                            double best = double.MaxValue;
+                            if (nearest == null)
+                                foreach (Edge own in face.Edges)
+                                {
+                                    if (own.GeometryType != CurveTypeEnum.kLineSegmentCurve) continue;
+                                    double[] a = Xyz(own.StartVertex.Point), b = Xyz(own.StopVertex.Point), ab = Minus(b, a);
+                                    double along = Math.Max(0, Math.Min(1, Dot(Minus(spot, a), ab) / Dot(ab, ab)));
+                                    double[] gap = Minus(spot, Plus(a, Scale(ab, along)));
+                                    if (Dot(gap, gap) < best) { best = Dot(gap, gap); nearest = own; }
+                                }
+                            bool onFace = Math.Abs(Dot(normal, Minus(spot, Xyz(face.PointOnFace)))) < 1e-6;
+                            if (!onFace || nearest == null)
+                            {
+                                interaction.StatusBarText = onFace ? "That face has no straight edge to turn the snap fit by" : "That point is not on the chosen face: pick one that is";
+                                dialog.BeginInvoke((Action)(() => select.ResetSelections()));
+                                return;
+                            }
+                            standOn = one; edge = nearest;
+                            dialog.BeginInvoke((Action)(() => dialog.Picked('p')));
+                        }
                         else if (one is Edge)
                         {
                             // An edge of some other face (one hidden behind, offered by Select Other) cannot place it.
@@ -136,7 +173,7 @@ namespace SnapFit
                             foreach (Edge own in face.Edges) if (own.TransientKey == ((Edge)one).TransientKey) onFace = true;
                             if (!onFace) { interaction.StatusBarText = "That edge is not on the chosen face: pick one of the face's own edges"; dialog.BeginInvoke((Action)(() => select.ResetSelections())); return; }   // cleared after this callback returns, never inside it
                             edge = (Edge)one;
-                            dialog.BeginInvoke((Action)(() => dialog.Picked(false)));
+                            dialog.BeginInvoke((Action)(() => dialog.Picked('e')));
                         }
                     };
                     dialog.ShowPreview = spec =>
@@ -147,7 +184,7 @@ namespace SnapFit
                         try
                         {
                             if (spec.Type == SnapType.Annular) BuildAnnular(doc.ComponentDefinition, spec, face, edge);
-                            else BuildOnFace(doc.ComponentDefinition, spec, face, edge);
+                            else BuildOnFace(doc.ComponentDefinition, spec, face, edge, standOn);
                             Refresh();
                             return null;
                         }
@@ -283,17 +320,31 @@ namespace SnapFit
             try { feature.Name = spec.Prefix.TrimEnd('_') + " " + role; } catch { /* a clash keeps Inventor's name */ }
         }
 
-        void BuildOnFace(PartComponentDefinition def, SnapSpec spec, Face face, Edge edge)
+        /// <summary>
+        /// On a flat face, from the middle of one of its edges, or from a point on the face (a sketch point,
+        /// work point or corner) with the edge only saying which way the snap fit is turned.
+        /// </summary>
+        void BuildOnFace(PartComponentDefinition def, SnapSpec spec, Face face, Edge edge, object point = null)
         {
             AddParameters(def, spec);
 
-            // A plane square to the edge at its midpoint, one offset along the edge,
-            // and an axis standing off the face: the sketch's origin and its "up".
-            WorkPoint mid = def.WorkPoints.AddByMidPoint(edge, false);
-            WorkPlane square = def.WorkPlanes.AddByNormalToCurve(edge, mid, false);
+            // A plane square to the edge, one offset along the edge, and an axis standing
+            // off the face: the sketch's origin and its "up".
+            WorkPoint edgeMiddle = def.WorkPoints.AddByMidPoint(edge, false);
+            WorkPlane square = def.WorkPlanes.AddByNormalToCurve(edge, edgeMiddle, false);
+            edgeMiddle.Visible = false; square.Visible = false;
+            WorkPoint mid = edgeMiddle;
+            if (point != null)
+            {
+                // The same plane carried to the picked point, so the snap fit follows the point wherever it goes.
+                mid = point as WorkPoint;
+                if (mid == null) { mid = def.WorkPoints.AddByPoint(point, false); mid.Visible = false; }
+                square = def.WorkPlanes.AddByPlaneAndPoint(square, mid, false);
+                square.Visible = false;
+            }
             WorkPlane plane = def.WorkPlanes.AddByPlaneAndOffset(square, spec.Prefix + "AlongEdge", false);
             WorkAxis upright = def.WorkAxes.AddByNormalToSurface(face, mid, false);
-            mid.Visible = false; square.Visible = false; plane.Visible = false; upright.Visible = false;
+            plane.Visible = false; upright.Visible = false;
 
             // Local frame: e along the edge, n out of the face, d across the face.
             UnitVector along = square.Plane.Normal;
@@ -304,7 +355,10 @@ namespace SnapFit
             if (Math.Abs(Dot(e, n)) > 1e-6)
                 throw new InvalidOperationException("That edge does not lie in the face you picked.");
             double[] d = Cross(n, e);
-            if (Dot(d, Minus(Xyz(face.PointOnFace), o)) < 0) d = Scale(d, -1);
+            // Across the face away from the edge. A picked point is measured the same way, unless it is on the edge itself.
+            double[] inward = Minus(o, Xyz(edgeMiddle.Point));
+            if (Math.Abs(Dot(d, inward)) < 1e-6) inward = Minus(Xyz(face.PointOnFace), o);
+            if (Dot(d, inward) < 0) d = Scale(d, -1);
             o = Plus(o, Scale(e, spec.AlongEdge * Cm));
 
             Func<double, double, Point> place = (x, y) => At(Plus(o, Plus(Scale(d, x * Cm), Scale(n, y * Cm))));
@@ -382,6 +436,11 @@ namespace SnapFit
             PlanarSketch sketch = def.Sketches.AddWithOrientation(plane, centre, true, true, rim, false);
             Profile bead = Draw(sketch, rim, new Solid { Outline = spec.Outline() }, place);
             Name((PartFeature)def.Features.RevolveFeatures.AddFull(bead, centre, PartFeatureOperationEnum.kJoinOperation), spec, "Bead");
+
+            // The figures need to know which part carries the bead: say so if the pick disagrees with the tick.
+            if ((outward < 0) != spec.BeadInBore)
+                Say("The bead was built " + (outward < 0 ? "in a bore" : "on a shaft") + ", but the figures were worked for one "
+                    + (spec.BeadInBore ? "in a bore" : "on a shaft") + ". Change that tick and read them again.");
 
             double diameter = 2 * radius / Cm;
             if (Math.Abs(diameter - spec.L1) > 0.01 * spec.L1)

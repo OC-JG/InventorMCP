@@ -43,6 +43,10 @@ static class Program
             foreach (bool flip in new[] { false, true })
                 OnBlock(new SnapSpec { Type = type, FromEdge = 15, AlongEdge = 4, Flip = flip });
         OnBlock(new SnapSpec { Type = SnapType.Cantilever, Taper = true, FromEdge = 15 }, "tapered ");
+        OnBlock(new SnapSpec { Type = SnapType.U, HookIn = true, Gap = 4, FromEdge = 15 }, "hook-in ");
+        foreach (SnapType type in new[] { SnapType.Cantilever, SnapType.U, SnapType.L, SnapType.Torsion })
+            OnBlock(new SnapSpec { Type = type, Ext = 2, FromEdge = 15 }, "extended ");
+        OnPoint();
         FlushWithTheEdge();
         OnBlock(new SnapSpec { Type = SnapType.L, FromEdge = 2, Flip = true, L2 = 14 }, "overhanging ");
         OnCylinder(false);
@@ -76,7 +80,7 @@ static class Program
     {
         Face top; Edge front;
         PartComponentDefinition def = Base(doc, out top, out front);
-        typeof(SnapFitAddIn).GetMethod("BuildOnFace", Hidden).Invoke(addin, new object[] { def, spec, top, front });
+        typeof(SnapFitAddIn).GetMethod("BuildOnFace", Hidden).Invoke(addin, new object[] { def, spec, top, front, null });
         return def;
     }
 
@@ -99,6 +103,42 @@ static class Program
         return def;
     }
 
+    /// <summary>Placed on a point: a work point at the edge's middle gives what the edge alone gives, a sketch point elsewhere the same solid moved, and it follows that point.</summary>
+    static void OnPoint()
+    {
+        PartDocument doc = NewPart();
+        try
+        {
+            var spec = new SnapSpec { Type = SnapType.Cantilever, FromEdge = 15 };
+            PartDocument plain = NewPart();
+            double byEdge = Added(Block(plain, spec));
+            plain.Close(true);
+
+            Face top; Edge front;
+            PartComponentDefinition def = Base(doc, out top, out front);
+            MethodInfo build = typeof(SnapFitAddIn).GetMethod("BuildOnFace", Hidden);
+            WorkPoint middle = def.WorkPoints.AddByMidPoint(front, false);
+            build.Invoke(addin, new object[] { def, spec, top, front, middle });
+            string why;
+            Check("on a work point at the edge's middle it equals one placed by the edge", Math.Abs(Added(def) - byEdge) < 1e-6 && Healthy(def, out why), Added(def) + " vs " + byEdge);
+            doc.Close(true);
+
+            doc = NewPart();
+            def = Base(doc, out top, out front);
+            PlanarSketch marks = def.Sketches.Add(top, false);
+            SketchPoint spot = marks.SketchPoints.Add(marks.ModelToSketchSpace(app.TransientGeometry.CreatePoint(5, 3, 1)), false);
+            marks.DimensionConstraints.AddTwoPointDistance(marks.SketchPoints.Add(marks.ModelToSketchSpace(app.TransientGeometry.CreatePoint(0, 3, 1)), false), spot,
+                DimensionOrientationEnum.kAlignedDim, marks.ModelToSketchSpace(app.TransientGeometry.CreatePoint(2, 4, 1)), false).Parameter.Name = "SpotX";
+            build.Invoke(addin, new object[] { def, new SnapSpec { Type = SnapType.Cantilever }, top, front, spot });
+            Check("on a sketch point it is the same solid, standing on the face", Math.Abs(Added(def) - byEdge) < 1e-6 && def.SurfaceBodies.Count == 1, Added(def) + " vs " + byEdge);
+            Set(def, "SpotX", "30 mm");
+            doc.Update();
+            Check("it follows the sketch point when that moves", Math.Abs(Added(def) - byEdge) < 1e-6 && def.SurfaceBodies.Count == 1 && Math.Abs(def.SurfaceBodies[1].RangeBox.MaxPoint.X - 8) < 1e-6, Added(def) + " vs " + byEdge);
+        }
+        catch (Exception ex) { Check("placed on a point", false, (ex.InnerException ?? ex).Message); }
+        finally { doc.Close(true); }
+    }
+
     /// <summary>What the dialog's preview does: build, undo, build again on the same picked face and edge, keep.</summary>
     static void PreviewThenKeep()
     {
@@ -109,11 +149,11 @@ static class Program
             PartComponentDefinition def = Base(doc, out top, out front);
             MethodInfo build = typeof(SnapFitAddIn).GetMethod("BuildOnFace", Hidden);
             Transaction first = app.TransactionManager.StartTransaction((_Document)doc, "Snap Fit");
-            build.Invoke(addin, new object[] { def, new SnapSpec { Type = SnapType.U, FromEdge = 15 }, top, front });
+            build.Invoke(addin, new object[] { def, new SnapSpec { Type = SnapType.U, FromEdge = 15 }, top, front, null });
             first.Abort();
             Check("an abandoned preview leaves the part as it was", Math.Abs(Added(def)) < 1e-6 && def.Parameters.UserParameters.Count == 1, Added(def) + " mm3");
             Transaction second = app.TransactionManager.StartTransaction((_Document)doc, "Snap Fit");
-            build.Invoke(addin, new object[] { def, new SnapSpec { Type = SnapType.Cantilever, FromEdge = 15 }, top, front });
+            build.Invoke(addin, new object[] { def, new SnapSpec { Type = SnapType.Cantilever, FromEdge = 15 }, top, front, null });
             second.End();
             double kept = Added(def);
             PartDocument fresh = NewPart();
@@ -130,8 +170,14 @@ static class Program
     static void Shots(string folder)
     {
         System.Windows.Forms.Application.EnableVisualStyles();
-        foreach (SnapType type in Enum.GetValues(typeof(SnapType)))
-            using (var dialog = new SnapFitDialog(new SnapSpec { Type = type }, MaterialData.Presets(), true))
+        var shown = new Dictionary<string, SnapSpec>();
+        foreach (SnapType type in Enum.GetValues(typeof(SnapType))) shown[type.ToString()] = new SnapSpec { Type = type };
+        shown["U-in-ext"] = new SnapSpec { Type = SnapType.U, HookIn = true, Ext = 2, Gap = 4 };
+        shown["Cantilever-ext"] = new SnapSpec { Type = SnapType.Cantilever, Ext = 3 };
+        shown["Annular-clear"] = new SnapSpec { Type = SnapType.Annular, L1 = 20, Hook = 0.3, Clearance = 0.2 };
+        shown["L-ext"] = new SnapSpec { Type = SnapType.L, Ext = 3 };
+        foreach (var one in shown)
+            using (var dialog = new SnapFitDialog(one.Value, MaterialData.Presets(), true))
             {
                 dialog.Location = new System.Drawing.Point(-4000, -4000);
                 dialog.Show();
@@ -139,7 +185,7 @@ static class Program
                 using (var picture = new System.Drawing.Bitmap(dialog.Width, dialog.Height))
                 {
                     dialog.DrawToBitmap(picture, new System.Drawing.Rectangle(0, 0, dialog.Width, dialog.Height));
-                    picture.Save(System.IO.Path.Combine(folder, type + ".png"));
+                    picture.Save(System.IO.Path.Combine(folder, one.Key + ".png"));
                 }
             }
     }
@@ -151,7 +197,9 @@ static class Program
         try
         {
             Face top; Edge front;
-            Base(doc, out top, out front);
+            PartComponentDefinition def = Base(doc, out top, out front);
+            PlanarSketch marks = def.Sketches.Add(top, false);   // a point in the middle of the face, to try placing on
+            marks.SketchPoints.Add(marks.ModelToSketchSpace(app.TransientGeometry.CreatePoint(4, 3, 1)), true);
             app.ActiveView.GoHome();
             typeof(SnapFitAddIn).GetMethod("OnExecute", Hidden).Invoke(addin, new object[] { null });
             Console.WriteLine("added " + Added(doc.ComponentDefinition).ToString("0.###") + " mm3; said: " + string.Join(" | ", said));
@@ -279,7 +327,7 @@ static class Program
             foreach (Edge edge in wall.Edges)
                 if (Math.Abs(edge.StartVertex.Point.Z - 3) < 1e-6) rim = edge;
 
-            var spec = new SnapSpec { Type = SnapType.Annular, L1 = radius * 20, FromEdge = 5, Gap = 1, Hook = 0.8, ReturnDeg = 45 };
+            var spec = new SnapSpec { BeadInBore = bore, Type = SnapType.Annular, L1 = radius * 20, FromEdge = 5, Gap = 1, Hook = 0.8, ReturnDeg = 45 };
             Func<double> solid = () => def.MassProperties.Volume * 1000;
             double before = solid();
             typeof(SnapFitAddIn).GetMethod("BuildAnnular", Hidden).Invoke(addin, new object[] { def, spec, wall, rim });
